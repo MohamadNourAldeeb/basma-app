@@ -1,0 +1,117 @@
+# Basma backend: API + PostgreSQL (pgvector) + Redis.  Start:  docker compose up -d --build
+# Optional HTTPS reverse proxy (needs a domain pointing at this machine):  docker compose --profile tls up -d
+name: basma
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  db:
+    <<: *hardening
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-basma}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-basma}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [data]
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # no "ports": the database is reachable only from the api container
+
+  redis:
+    <<: *hardening
+    image: redis:7.4.1-alpine
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - volatile-lru
+      - --rename-command
+      - FLUSHALL
+      - ""
+      - --rename-command
+      - CONFIG
+      - ""
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    networks: [data]
+    user: "999:1000"   # the image's redis user; nothing runs as root
+    read_only: true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    <<: *hardening
+    build:
+      context: .
+      args:
+        INSTALL_DEV: ${INSTALL_DEV:-false}
+    image: basma-api:1.0.0
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-basma}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-basma}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    ports:
+      # API_BIND=127.0.0.1 keeps it off the LAN (use with the tls profile); 0.0.0.0 lets phones on the LAN reach it.
+      - "${API_BIND:-0.0.0.0}:${API_PORT:-8000}:8000"
+    volumes:
+      - models:/models
+      - photos:/data/photos
+    networks: [data, edge]
+    read_only: true
+    tmpfs: ["/tmp:size=512m"]
+    cap_drop: [ALL]
+    deploy:
+      resources:
+        limits: { memory: 4g }
+
+  caddy:
+    <<: *hardening
+    profiles: [tls]
+    image: caddy:2.8.4-alpine
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge]
+    depends_on: [api]
+
+networks:
+  data:
+    internal: true   # db + redis: no internet access, not reachable from the host
+  edge: {}
+
+volumes:
+  pgdata:
+  models:
+  photos:
+  caddy_data:
+  caddy_config:
